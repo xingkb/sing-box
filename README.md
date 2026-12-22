@@ -1,58 +1,100 @@
 # sing-box
 
+[![English](https://img.shields.io/badge/English-current-blue?style=flat-square)](README.md)
+[![简体中文](https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-switch-lightgrey?style=flat-square)](README.zh-CN.md)
+
 Install the latest stable sing-box on Debian, Ubuntu, or Alpine. Supports systemd, OpenRC, and background mode for containers without an init system.
 
-| Protocol | Port |
-| --- | --- |
-| VLESS + REALITY + XTLS Vision | 60001/tcp |
-| Hysteria2 | 60002/udp |
-| TUIC v5 | 60003/udp |
-| Snell v5 (v4-compatible clients) | 60004/tcp |
-| Snell v6 | 60005/tcp |
+A single script `sb.sh` installs four inbounds with random credentials and random free ports in `50000-59999`:
+
+| Protocol | Transport | Port |
+| --- | --- | --- |
+| VLESS + REALITY + XTLS Vision | TCP | random 50000-59999 |
+| Hysteria2 | UDP | random 50000-59999 |
+| TUIC v5 | UDP | random 50000-59999 |
+| Snell v6 | TCP | random 50000-59999 |
+
+The selected ports are shown after installation and reused on re-install.
 
 REALITY, Hysteria2, and TUIC all use `www.npmjs.com` as the SNI. Hysteria2 and TUIC use a self-signed certificate, so clients skip certificate verification.
 
 ## Install
 
-In `sbXY.sh`, X is the IP version in the client links (how clients reach the server) and Y is the IP version the server prefers for outbound traffic, including the REALITY handshake. `sb.sh` is 4 and 4.
+```sh
+curl -fsSL https://raw.githubusercontent.com/xingkb/sing-box/main/sb.sh -o sb.sh && sh sb.sh
+```
 
-| Script | Client links | Outbound |
+The default mode is `64` (client links prefer IPv6, outbound prefers IPv4). Install output includes both IPv4 and IPv6 links when both are available.
+
+### Mode
+
+`sh sb.sh <mode>` selects address preferences. The first digit is the preferred address family for client configs and link order; the second digit is the server's outbound/DNS preference, including the REALITY handshake.
+
+| Mode | Client preference | Outbound preference |
 | --- | --- | --- |
-| `sb.sh` | IPv4 | IPv4 |
-| `sb46.sh` | IPv4 | IPv6 |
-| `sb64.sh` | IPv6 | IPv4 |
-| `sb66.sh` | IPv6 | IPv6 |
+| `44` | IPv4 | IPv4 |
+| `46` | IPv4 | IPv6 |
+| `64` (default) | IPv6 | IPv4 |
+| `66` | IPv6 | IPv6 |
 
-### IPv4-only host
-```
-curl -fsSL https://raw.githubusercontent.com/ska196/sing-box/main/sb.sh -o sb.sh && sh sb.sh
-```
-
-### IPv4 + IPv6 or IPv6-only host (recommended)
-```
-curl -fsSL https://raw.githubusercontent.com/ska196/sing-box/main/sb66.sh -o sb66.sh && sh sb66.sh
+```sh
+sh sb.sh 66        # IPv6 preferred for clients and outbound
+sh sb.sh 64 4      # mode 64, output/use IPv4 links only
+sh sb.sh 66 6      # mode 66, output/use IPv6 links only
 ```
 
-This setup is recommended because it is less likely to be blocked.
+The selected mode is saved and reused when no mode argument is given (a fresh install defaults to `64`). Re-running the installer keeps existing credentials and valid ports.
 
-For `sb46.sh` or `sb64.sh`, put its name in place of `sb.sh` in the first command.
+### Address family in link output
+
+By default both IPv4 and IPv6 links are output when both addresses are available, in the order preferred by the mode's first digit:
+
+- omit the `4`/`6` argument: dual-stack output
+- `4`: output only IPv4 links
+- `6`: output only IPv6 links
+
+Every link remark gets a `-v4` or `-v6` suffix, for example `#hysteria2-v4`, `#reality-v6`.
+
+```sh
+SERVER=203.0.113.10 sh sb.sh --show   # override the server address used in links
+```
+
+`SERVER=` works with every mode and with `--show` / `--client-config`.
 
 ## Usage
 
-Run these with the script you installed with:
-
 ```sh
-sh sb.sh --show           # Show addresses, client links, and credentials
-sh sb.sh --client-config  # Write client configs (an install also does this)
-sh sb.sh --uninstall      # Stop and remove the installation
+sh sb.sh --show           # print only import links (one per line, dual-stack)
+sh sb.sh --show 4         # print only IPv4 import links
+sh sb.sh --show 6         # print only IPv6 import links
+sh sb.sh --show d         # print the detailed original view (addresses, links, credentials)
+sh sb.sh --show d 4       # detailed view, IPv4 only
+sh sb.sh --client-config  # write client configs (an install also does this)
+sh sb.sh --uninstall      # stop and remove the installation and its firewall rules
 ```
+
+`--show d` keeps the original output layout: section headers and credentials such as `uuid`, `public key`, `short id`, `sni`, `password`, and `psk` are printed on separate lines. Plain `--show` is intended for scripts and quick copying: it prints only import links / Snell config lines, with no headers or credentials.
+
+## Ports
+
+Ports are not hardcoded. On first install the script picks four distinct, currently unused ports from `50000-59999` using the system RNG and checks `/proc/net/*` for bound ports. Ports are saved in `config.json`; re-installing keeps them when they are still valid. The same ports are used for the service and the firewall rules.
+
+## Firewall and verification
+
+- The script detects and opens the local firewall automatically:
+  - **ufw**: `ufw allow <port>/<proto>`
+  - **firewalld**: `firewall-cmd --permanent --add-port=<port>/<proto>` + reload
+  - **iptables/ip6tables**: INPUT ACCEPT rules tagged `sing-box`; persistence via `netfilter-persistent save` or OpenRC `iptables save` when available
+  - Rules added by the script are removed on `--uninstall`, and stale ports are cleaned up if ports change.
+- If no active local firewall is detected, the script prints a warning with the ports to open. **Cloud security groups / provider firewalls must still be opened manually** for TCP `VLESS_PORT`, UDP `HY2_PORT`, UDP `TUIC_PORT`, TCP `SNELL_V6_PORT`.
+- The downloaded sing-box archive is verified against the SHA-256 asset digest from the GitHub Release API before extraction. If the digest cannot be fetched (for example API rate limiting), set a token: `GITHUB_TOKEN=... sh sb.sh`.
 
 ## Client configs
 
-Files are written to `/root/sing-box` and contain credentials, so copy them over a secure channel. Re-running the installer keeps the credentials.
+Files are written to `/root/sing-box` and contain credentials, so copy them over a secure channel. Re-running the installer keeps the credentials and ports.
 
 | File | Use with |
-| --- | --- | 
+| --- | --- |
 | `clash-pc.yaml` | Clash Verge Rev, Clash Party (Windows, macOS, Linux) |
 | `clash-mobile.yaml` | mihomo-based apps (Android, iOS) |
 | `singbox-pc.json` | sing-box 1.14+ (Windows, macOS, Linux) |
@@ -60,7 +102,12 @@ Files are written to `/root/sing-box` and contain credentials, so copy them over
 | `singbox-ios.json` | sing-box 1.14+ (iOS) |
 | `egern.yaml` | Egern (Apple devices) |
 
-The sing-box and Clash configs multiplex REALITY traffic (h2mux with padding), normally over 4 TCP connections at most. Two cases don't get multiplexing:
+- Client configs contain a single `server` address: an explicit `4`/`6` argument wins, otherwise the mode's first digit is used, falling back to the other family if needed.
+- **Snell v5 was removed**; only Snell v6 is kept. sing-box configs include `snell-v6`. Clash (mihomo) and Egern have no Snell v6 client, so those configs contain the remaining three nodes: `reality`, `hysteria2`, `tuic`.
+- The sing-box and Clash configs multiplex REALITY traffic (h2mux with padding), normally over 4 TCP connections at most. Two cases don't get multiplexing:
+  - **Egern** has no multiplex option for VLESS, so it opens one TCP connection to the server for every proxied connection.
+  - **`vless://` links** have no multiplex field in the [share-link standard](https://github.com/XTLS/Xray-core/discussions/716). After importing one, turn multiplex on in the client yourself (h2mux, padding on). The server accepts connections with or without multiplex.
 
-- **Egern** has no multiplex option for VLESS, so it opens one TCP connection to the server for every proxied connection.
-- **`vless://` links** have no multiplex field in the [share-link standard](https://github.com/XTLS/Xray-core/discussions/716). After importing one, turn multiplex on in the client yourself (h2mux, padding on). The server accepts connections with or without multiplex.
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).

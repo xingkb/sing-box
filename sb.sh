@@ -5,11 +5,13 @@ set -eu
 SING_BOX_VERSION=""
 SERVICE_NAME=sing-box
 
-VLESS_PORT=60001
-HY2_PORT=60002
-TUIC_PORT=60003
-SNELL_PORT=60004
-SNELL_V6_PORT=60005
+# Ports are randomly picked from this range on first install and then kept.
+PORT_MIN=50000
+PORT_MAX=59999
+VLESS_PORT=""
+HY2_PORT=""
+TUIC_PORT=""
+SNELL_V6_PORT=""
 
 VLESS_UUID=""
 REALITY_PRIVATE=""
@@ -23,6 +25,8 @@ REALITY_DEST_PORT=443
 
 BASE_DIR="${SING_BOX_HOME:-/root/sing-box}"
 BIN_PATH="$BASE_DIR/sing-box"
+MODE_FILE="$BASE_DIR/mode"
+FIREWALL_STATE_FILE="$BASE_DIR/firewall-ports"
 
 CONF_DIR="$BASE_DIR/conf"
 LOG_DIR="$BASE_DIR/logs"
@@ -49,7 +53,7 @@ OLD_CLIENT_DIR="$BASE_DIR/client"
 GO_MEMORY_LIMIT=48MiB
 TCP_BUFFER_MAX=4194304
 
-SERVER=""
+SERVER="${SERVER:-}"
 SERVER_IPV4=""
 SERVER_IPV6=""
 
@@ -70,47 +74,89 @@ usage() {
   cat << 'USAGE'
 sing-box installer for Alpine Linux and Debian/Ubuntu.
 
-Installs sing-box and starts five inbounds with random credentials:
-  * VLESS + REALITY (XTLS-Vision)  on 60001/tcp
-  * Hysteria2                      on 60002/udp
-  * TUIC v5                        on 60003/udp
-  * Snell v5 (v4 compatible)       on 60004/tcp
-  * Snell v6                       on 60005/tcp
+Installs sing-box and starts four inbounds with random credentials and random ports:
+  * VLESS + REALITY (XTLS-Vision)  TCP
+  * Hysteria2                      UDP
+  * TUIC v5                        UDP
+  * Snell v6                       TCP
 
 Usage:
-  ./sb.sh              install (or repair) and start
-  ./sb.sh --show       print the share links for an existing install
-  ./sb.sh --client-config
-                        write Clash, sing-box and Egern client configs
-  ./sb.sh --uninstall  stop and remove everything this script created
+  ./sb.sh [44|64|46|66] [4|6] [action]
 
-Client configs send China and LAN traffic direct and everything else through
-the proxy, with 223.5.5.5 as DNS. They contain credentials and are written to
-the state directory; an install rewrites them.
+Mode (default 64):
+  44  client links prefer IPv4, outbound prefers IPv4
+  46  client links prefer IPv4, outbound prefers IPv6
+  64  client links prefer IPv6, outbound prefers IPv4
+  66  client links prefer IPv6, outbound prefers IPv6
 
+IP family for links (default: dual stack):
+  4   output only IPv4 addresses and links
+  6   output only IPv6 addresses and links
+  (omit) output both IPv4 and IPv6 when available
+
+Actions:
+  (none), --install   install (or repair) and start
+  --show              print only import links
+  --show d            print the detailed view (addresses, links, credentials)
+  --client-config     write Clash, sing-box and Egern client configs
+  --uninstall         stop and remove everything this script created
+
+Examples:
+  ./sb.sh 66            install mode 66, dual-stack links
+  ./sb.sh 64 4          install mode 64, IPv4 links only
+  ./sb.sh --show 6      print IPv6 import links only
+  ./sb.sh --show d      detailed view
+  SERVER=203.0.113.10 ./sb.sh --show
+
+Ports are chosen randomly from 50000-59999 and kept on re-install.
+The local firewall (ufw, firewalld or iptables) is opened automatically
+when one is active. Cloud security groups must still be opened manually.
+Client configs are written to the state directory and contain credentials.
 Always installs the latest stable sing-box release; re-running upgrades it.
-REALITY, Hysteria2 and TUIC all use www.npmjs.com as the SNI.
-Hysteria2 and TUIC use a self-signed certificate; clients skip verification.
-Re-running keeps the existing credentials; --uninstall removes them.
-
-State lives under /root/sing-box (binary, config, logs, pids).
-Set SING_BOX_HOME to put it somewhere else.
-
-Supports both systemd (Debian/Ubuntu) and OpenRC (Alpine); falls back to a
-background process when neither init is present (e.g. inside a container).
-sing-box is restarted automatically if it exits or is killed (e.g. by OOM).
+Downloaded archives are verified against the release SHA-256 digest.
+State lives under /root/sing-box (set SING_BOX_HOME to change it).
+Supports systemd (Debian/Ubuntu), OpenRC (Alpine), or a background process.
 USAGE
 }
 
 MODE=install
-case "${1:-}" in
-  ""|--install)         MODE=install ;;
-  --show)               MODE=show ;;
-  --client-config)      MODE=client-config ;;
-  --uninstall|--remove) MODE=uninstall ;;
-  -h|--help)            usage; exit 0 ;;
-  *) die "unknown option: $1 (try --show, --client-config or --uninstall)" ;;
-esac
+VARIANT=""
+IP_FAMILY=""
+DETAIL=0
+
+for arg in "$@"; do
+  case "$arg" in
+    44|64|46|66) VARIANT=$arg ;;
+    4|6) IP_FAMILY=$arg ;;
+    d) DETAIL=1 ;;
+    --install) MODE=install ;;
+    --show) MODE=show ;;
+    --client-config) MODE=client-config ;;
+    --uninstall|--remove) MODE=uninstall ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $arg (try --help)" ;;
+  esac
+done
+if [ "$DETAIL" -eq 1 ] && [ "$MODE" != show ]; then
+  die "d is only valid with --show"
+fi
+
+# Resolve mode: explicit argument first, then saved mode, then default 64.
+if [ -z "$VARIANT" ]; then
+  if [ -s "$MODE_FILE" ]; then
+    VARIANT=$(cat "$MODE_FILE" 2>/dev/null || true)
+    case "$VARIANT" in 44|64|46|66) ;; *) VARIANT=64 ;; esac
+  else
+    VARIANT=64
+  fi
+fi
+CLIENT_FAMILY=${VARIANT%?}
+OUTBOUND_FAMILY=${VARIANT#?}
+if [ "$OUTBOUND_FAMILY" = 6 ]; then
+  OUTBOUND_STRATEGY=prefer_ipv6
+else
+  OUTBOUND_STRATEGY=prefer_ipv4
+fi
 
 case "$MODE" in
   show|client-config) ;;
@@ -199,6 +245,23 @@ detect_arch() {
   esac
 }
 
+release_asset_digest() {
+  _ver=$1
+  _asset=$2
+  _api="https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${_ver}"
+  _accept='Accept: application/vnd.github+json'
+  _ua='User-Agent: sing-box-installer'
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    _json=$(printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" | \
+      curl -fsSL --retry 3 --connect-timeout 15 -K - -H "$_accept" -H "$_ua" "$_api" 2>/dev/null) || _json=""
+  else
+    _json=$(curl -fsSL --retry 3 --connect-timeout 15 -H "$_accept" -H "$_ua" "$_api" 2>/dev/null) || _json=""
+  fi
+  [ -n "$_json" ] || return 1
+  printf '%s' "$_json" | jq -er --arg name "$_asset" \
+    '.assets[] | select(.name == $name) | .digest // empty' 2>/dev/null
+}
+
 fetch_binary() {
   ARCH=$(detect_arch)
   BASE="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}"
@@ -212,12 +275,36 @@ fetch_binary() {
   fi
 
   for variant in $CANDIDATES; do
-    URL="$BASE/sing-box-${SING_BOX_VERSION}-linux-${variant}.tar.gz"
+    ASSET="sing-box-${SING_BOX_VERSION}-linux-${variant}.tar.gz"
+    URL="$BASE/$ASSET"
     log "downloading sing-box $SING_BOX_VERSION ($variant)"
     if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$TMP/sb.tar.gz" "$URL" 2>/dev/null; then
       warn "no release asset for $variant"
       continue
     fi
+    if ! EXPECTED_DIGEST=$(release_asset_digest "$SING_BOX_VERSION" "$ASSET") || [ -z "$EXPECTED_DIGEST" ]; then
+      rm -rf "$TMP"
+      die "could not obtain the SHA-256 digest for $ASSET from GitHub (set GITHUB_TOKEN if the API is rate-limited)"
+    fi
+    case "$EXPECTED_DIGEST" in
+      sha256:*) EXPECTED_SHA=${EXPECTED_DIGEST#sha256:} ;;
+      *) rm -rf "$TMP"; die "unexpected digest format for $ASSET: $EXPECTED_DIGEST" ;;
+    esac
+    printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-fA-F]{64}$' || {
+      rm -rf "$TMP"
+      die "invalid SHA-256 digest for $ASSET"
+    }
+    if ! ACTUAL_SHA=$(openssl dgst -sha256 "$TMP/sb.tar.gz" | awk '{print $NF}'); then
+      rm -rf "$TMP"
+      die "could not compute the SHA-256 checksum of $ASSET"
+    fi
+    ACTUAL_SHA=$(printf '%s' "$ACTUAL_SHA" | tr 'A-F' 'a-f')
+    EXPECTED_SHA=$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')
+    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+      rm -rf "$TMP"
+      die "SHA-256 checksum mismatch for $ASSET (expected $EXPECTED_SHA, got $ACTUAL_SHA)"
+    fi
+    ok "verified SHA-256 checksum for $ASSET"
     if ! tar -xzf "$TMP/sb.tar.gz" -C "$TMP" 2>/dev/null; then
       warn "could not extract $variant archive"
       continue
@@ -275,9 +362,9 @@ ensure_dirs() {
 reuse_credentials() {
   [ -s "$CONF_FILE" ] && [ -s "$REALITY_PUBLIC_FILE" ] || return 1
   saved_settings=$(jq -er '
-    (.inbounds[] | select(.type == "vless")) as $vless |
-    (.inbounds[] | select(.type == "hysteria2")) as $hy2 |
-    (.inbounds[] | select(.type == "snell" and .version == 5)) as $snell |
+    ([.inbounds[] | select(.type == "vless")][0]) as $vless |
+    ([.inbounds[] | select(.type == "hysteria2")][0]) as $hy2 |
+    ([.inbounds[] | select(.type == "snell")][0]) as $snell |
     [$vless.users[0].uuid, $vless.tls.reality.private_key,
      $vless.tls.reality.short_id[0], $hy2.users[0].password, $snell.psk] |
     if all(.[]; type == "string" and length > 0) then @tsv
@@ -306,6 +393,79 @@ generate_credentials() {
   SNELL_PSK=$(openssl rand -hex 32) || die "could not generate Snell key"
 }
 
+# Reads bound ports from /proc so no extra tools are needed.
+port_in_use() {
+  _phex=$(printf '%04X' "$1")
+  for _pf in /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6; do
+    [ -r "$_pf" ] || continue
+    if awk -v h="$_phex" 'NR > 1 { split($2, a, ":"); if (toupper(a[2]) == h) found = 1 } END { exit !found }' "$_pf" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+random_free_port() {
+  _excluded=$1
+  _tries=0
+  while [ "$_tries" -lt 200 ]; do
+    _tries=$((_tries + 1))
+    _rand_hex=$(openssl rand -hex 2) || return 1
+    _rand=$((0x$_rand_hex))
+    _candidate=$((PORT_MIN + _rand % (PORT_MAX - PORT_MIN + 1)))
+    case " $_excluded " in
+      *" $_candidate "*) continue ;;
+    esac
+    if ! port_in_use "$_candidate"; then
+      printf '%s' "$_candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+allocate_ports() {
+  _used=""
+  VLESS_PORT=$(random_free_port "$_used") || die "could not find a free port in $PORT_MIN-$PORT_MAX"
+  _used="$_used $VLESS_PORT"
+  HY2_PORT=$(random_free_port "$_used") || die "could not find a free port in $PORT_MIN-$PORT_MAX"
+  _used="$_used $HY2_PORT"
+  TUIC_PORT=$(random_free_port "$_used") || die "could not find a free port in $PORT_MIN-$PORT_MAX"
+  _used="$_used $TUIC_PORT"
+  SNELL_V6_PORT=$(random_free_port "$_used") || die "could not find a free port in $PORT_MIN-$PORT_MAX"
+  ok "selected ports: VLESS $VLESS_PORT/tcp, Hysteria2 $HY2_PORT/udp, TUIC $TUIC_PORT/udp, Snell v6 $SNELL_V6_PORT/tcp"
+}
+
+# Reuse ports from an existing install when they are already in the random range.
+load_existing_ports() {
+  [ -s "$CONF_FILE" ] || return 1
+  saved_ports=$(jq -er --argjson min "$PORT_MIN" --argjson max "$PORT_MAX" '
+    ([.inbounds[] | select(.type == "vless")][0]) as $vless |
+    ([.inbounds[] | select(.type == "hysteria2")][0]) as $hy2 |
+    ([.inbounds[] | select(.type == "tuic")][0]) as $tuic |
+    ([.inbounds[] | select(.type == "snell" and .version == 6)][0]) as $snell |
+    [$vless.listen_port, $hy2.listen_port, $tuic.listen_port, $snell.listen_port] |
+    if all(.[]; type == "number" and . >= $min and . <= $max) then @tsv
+    else error("ports missing or out of range") end
+  ' "$CONF_FILE" 2>/dev/null) || return 1
+  IFS="$(printf '\t')" read -r _vp _hp _tp _sp << PORTS
+$saved_ports
+PORTS
+  if [ -z "$_vp" ] || [ -z "$_hp" ] || [ -z "$_tp" ] || [ -z "$_sp" ]; then
+    return 1
+  fi
+  if [ "$_vp" = "$_hp" ] || [ "$_vp" = "$_tp" ] || [ "$_vp" = "$_sp" ] || \
+     [ "$_hp" = "$_tp" ] || [ "$_hp" = "$_sp" ] || [ "$_tp" = "$_sp" ]; then
+    return 1
+  fi
+  VLESS_PORT=$_vp
+  HY2_PORT=$_hp
+  TUIC_PORT=$_tp
+  SNELL_V6_PORT=$_sp
+  ok "keeping existing ports: VLESS $VLESS_PORT/tcp, Hysteria2 $HY2_PORT/udp, TUIC $TUIC_PORT/udp, Snell v6 $SNELL_V6_PORT/tcp"
+  return 0
+}
+
 write_config() (
   umask 077
   # Set permissions before writing, including when replacing an existing file.
@@ -331,14 +491,14 @@ write_config() (
       }
     ],
     "final": "dns-local",
-    "strategy": "prefer_ipv4"
+    "strategy": "$OUTBOUND_STRATEGY"
   },
   "inbounds": [
     {
       "type": "vless",
       "tag": "vless-reality-in",
       "listen": "::",
-      "listen_port": 60001,
+      "listen_port": $VLESS_PORT,
       "users": [
         {
           "name": "default",
@@ -369,7 +529,7 @@ write_config() (
       "type": "hysteria2",
       "tag": "hy2-in",
       "listen": "::",
-      "listen_port": 60002,
+      "listen_port": $HY2_PORT,
       "ignore_client_bandwidth": true,
       "users": [
         {
@@ -391,7 +551,7 @@ write_config() (
       "type": "tuic",
       "tag": "tuic-in",
       "listen": "::",
-      "listen_port": 60003,
+      "listen_port": $TUIC_PORT,
       "users": [
         {
           "name": "default",
@@ -412,17 +572,9 @@ write_config() (
     },
     {
       "type": "snell",
-      "tag": "snell-in",
-      "listen": "::",
-      "listen_port": 60004,
-      "version": 5,
-      "psk": "$SNELL_PSK"
-    },
-    {
-      "type": "snell",
       "tag": "snell-v6-in",
       "listen": "::",
-      "listen_port": 60005,
+      "listen_port": $SNELL_V6_PORT,
       "version": 6,
       "psk": "$SNELL_PSK",
       "mode": "default"
@@ -454,7 +606,7 @@ write_config() (
     "final": "direct",
     "default_domain_resolver": {
       "server": "dns-local",
-      "strategy": "prefer_ipv4"
+      "strategy": "$OUTBOUND_STRATEGY"
     }
   }
 }
@@ -465,16 +617,19 @@ CONFIG
 load_credentials() {
   command -v jq >/dev/null 2>&1 || die "jq is required to read the saved configuration"
   client_settings=$(jq -er '
-    (.inbounds[] | select(.type == "vless")) as $vless |
-    (.inbounds[] | select(.type == "hysteria2")) as $hy2 |
-    (.inbounds[] | select(.type == "snell" and .version == 5)) as $snell |
+    ([.inbounds[] | select(.type == "vless")][0]) as $vless |
+    ([.inbounds[] | select(.type == "hysteria2")][0]) as $hy2 |
+    ([.inbounds[] | select(.type == "tuic")][0]) as $tuic |
+    ([.inbounds[] | select(.type == "snell" and .version == 6)][0]) as $snell |
     [$vless.users[0].uuid, $vless.tls.server_name,
-     $vless.tls.reality.short_id[0], $hy2.users[0].password, $snell.psk] |
-    if all(.[]; type == "string" and length > 0) then @tsv
+     $vless.tls.reality.short_id[0], $hy2.users[0].password, $snell.psk] as $strs |
+    [$vless.listen_port, $hy2.listen_port, $tuic.listen_port, $snell.listen_port] as $ports |
+    if all($strs[]; type == "string" and length > 0) and all($ports[]; type == "number" and . > 0) then
+      ($strs + $ports | @tsv)
     else error("missing client settings") end
   ' "$CONF_FILE") || die "could not read credentials from $CONF_FILE"
   [ -n "$client_settings" ] || die "no client credentials found in $CONF_FILE"
-  IFS="$(printf '\t')" read -r VLESS_UUID SNI REALITY_SHORT_ID HY2_PASSWORD SNELL_PSK << SETTINGS
+  IFS="$(printf '\t')" read -r VLESS_UUID SNI REALITY_SHORT_ID HY2_PASSWORD SNELL_PSK VLESS_PORT HY2_PORT TUIC_PORT SNELL_V6_PORT << SETTINGS
 $client_settings
 SETTINGS
   [ -s "$REALITY_PUBLIC_FILE" ] || die "missing $REALITY_PUBLIC_FILE; re-run sb.sh to generate credentials"
@@ -697,14 +852,14 @@ start_service() {
 verify_listening() {
   sleep 2
   failed=0
-  for p in "$VLESS_PORT/tcp" "$HY2_PORT/udp" "$TUIC_PORT/udp" "$SNELL_PORT/tcp" "$SNELL_V6_PORT/tcp"; do
+  for p in "$VLESS_PORT/tcp" "$HY2_PORT/udp" "$TUIC_PORT/udp" "$SNELL_V6_PORT/tcp"; do
     port=${p%/*}
     proto=${p#*/}
     if command -v ss >/dev/null 2>&1; then
       if [ "$proto" = tcp ]; then ss_flags=-lnt; else ss_flags=-lnu; fi
-      ss "$ss_flags" 2>/dev/null | grep -qE "[:.]$port[[:space:]]" || failed=1
+      ss "$ss_flags" 2>/dev/null | grep -qE "[:.]${port}[[:space:]]" || failed=1
     elif command -v netstat >/dev/null 2>&1; then
-      netstat -an 2>/dev/null | grep -qE "^$proto.*[:.]$port[[:space:]]" || failed=1
+      netstat -an 2>/dev/null | grep -qE "^$proto.*[:.]${port}[[:space:]]" || failed=1
     elif command -v lsof >/dev/null 2>&1; then
       if [ "$proto" = tcp ]; then
         lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 || failed=1
@@ -722,12 +877,12 @@ verify_listening() {
     fi
     exit 1
   fi
-  ok "listening on $VLESS_PORT/tcp, $HY2_PORT/udp, $TUIC_PORT/udp, $SNELL_PORT/tcp and $SNELL_V6_PORT/tcp"
+  ok "listening on $VLESS_PORT/tcp, $HY2_PORT/udp, $TUIC_PORT/udp and $SNELL_V6_PORT/tcp"
 }
 
 public_ip() {
   for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
-    ip=$(curl -4 -fsS --connect-timeout 8 "$url" 2>/dev/null | tr -d '[:space:]') || ip=""
+    ip=$(curl -4 -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]') || ip=""
     case "$ip" in
       *[!0-9a-fA-F:.]*|"") continue ;;
       *) printf '%s' "$ip"; return 0 ;;
@@ -756,60 +911,170 @@ print_section() {
 
 detect_server() {
   [ -z "$SERVER" ] || return 0
-  SERVER_IPV4=$(public_ip) || SERVER_IPV4=""
-  SERVER_IPV6=$(public_ipv6) || SERVER_IPV6=""
-  SERVER="${SERVER_IPV4:-${SERVER_IPV6:-<your-server-ip>}}"
+  if [ -z "$SERVER_IPV4" ] && [ -z "$SERVER_IPV6" ]; then
+    SERVER_IPV4=$(public_ip) || SERVER_IPV4=""
+    SERVER_IPV6=$(public_ipv6) || SERVER_IPV6=""
+  fi
+  return 0
 }
 
-show_links() {
-  load_credentials
-  detect_server
-  URI_SERVER=$SERVER
-  case "$URI_SERVER" in
-    *:*) URI_SERVER="[$URI_SERVER]" ;;
+uri_host() {
+  case "$1" in
+    *:*) printf '[%s]' "$1" ;;
+    *)   printf '%s' "$1" ;;
   esac
+}
+
+# Builds one "family address" line per selected target into $TARGETS.
+build_link_targets() {
+  detect_server
+  TARGETS=""
+  if [ -n "$SERVER" ]; then
+    case "$SERVER" in
+      *:*) _bt_fam=6 ;;
+      *)   _bt_fam=4 ;;
+    esac
+    TARGETS="$_bt_fam $SERVER"
+    if [ -n "$IP_FAMILY" ] && [ "$IP_FAMILY" != "$_bt_fam" ]; then
+      warn "SERVER=$SERVER is IPv$_bt_fam but IP family $IP_FAMILY was requested; using SERVER"
+    fi
+    return 0
+  fi
+  if [ -n "$IP_FAMILY" ]; then
+    if [ "$IP_FAMILY" = 4 ]; then
+      if [ -n "$SERVER_IPV4" ]; then TARGETS="4 $SERVER_IPV4"; fi
+    else
+      if [ -n "$SERVER_IPV6" ]; then TARGETS="6 $SERVER_IPV6"; fi
+    fi
+  elif [ "$CLIENT_FAMILY" = 6 ]; then
+    if [ -n "$SERVER_IPV6" ]; then TARGETS="6 $SERVER_IPV6"; fi
+    if [ -n "$SERVER_IPV4" ]; then
+      if [ -n "$TARGETS" ]; then TARGETS="$TARGETS
+4 $SERVER_IPV4"; else TARGETS="4 $SERVER_IPV4"; fi
+    fi
+  else
+    if [ -n "$SERVER_IPV4" ]; then TARGETS="4 $SERVER_IPV4"; fi
+    if [ -n "$SERVER_IPV6" ]; then
+      if [ -n "$TARGETS" ]; then TARGETS="$TARGETS
+6 $SERVER_IPV6"; else TARGETS="6 $SERVER_IPV6"; fi
+    fi
+  fi
+  [ -n "$TARGETS" ] || return 1
+  return 0
+}
+
+# Original detailed layout: addresses, links and credentials on separate lines.
+show_links_detailed() {
+  load_credentials
+  build_link_targets || die "could not determine the server's public IP; set SERVER=<address>"
   printf '\n%s========================================================%s\n' "$C_BOLD" "$C_RESET"
   printf '%s  sing-box is running%s\n' "$C_BOLD" "$C_RESET"
   printf '%s========================================================%s\n' "$C_BOLD" "$C_RESET"
-  if [ -n "$SERVER_IPV4" ]; then
-    printf '  ipv4        %s\n' "$SERVER_IPV4"
+  _d_v4=""
+  _d_v6=""
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    case "$_t_fam" in
+      4) _d_v4=$_t_addr ;;
+      6) _d_v6=$_t_addr ;;
+    esac
+  done << TARGETS
+$TARGETS
+TARGETS
+  if [ -n "$_d_v4" ]; then
+    printf '  ipv4        %s\n' "$_d_v4"
   fi
-  if [ -n "$SERVER_IPV6" ]; then
-    printf '  ipv6        %s\n' "$SERVER_IPV6"
+  if [ -n "$_d_v6" ]; then
+    printf '  ipv6        %s\n' "$_d_v6"
   fi
 
   print_section "VLESS + REALITY" "$VLESS_PORT/tcp"
-  printf '  vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#reality\n' \
-    "$VLESS_UUID" "$URI_SERVER" "$VLESS_PORT" "$SNI" "$REALITY_PUBLIC" "$REALITY_SHORT_ID"
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    _t_host=$(uri_host "$_t_addr")
+    printf '  vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#reality-v%s\n' \
+      "$VLESS_UUID" "$_t_host" "$VLESS_PORT" "$SNI" "$REALITY_PUBLIC" "$REALITY_SHORT_ID" "$_t_fam"
+  done << TARGETS
+$TARGETS
+TARGETS
   printf '  uuid        %s\n' "$VLESS_UUID"
   printf '  public key  %s\n' "$REALITY_PUBLIC"
   printf '  short id    %s\n' "$REALITY_SHORT_ID"
   printf '  sni         %s\n' "$SNI"
 
   print_section "Hysteria2" "$HY2_PORT/udp"
-  printf '  hysteria2://%s@%s:%s?sni=%s&alpn=h3&insecure=1#hysteria2\n' \
-    "$HY2_PASSWORD" "$URI_SERVER" "$HY2_PORT" "$SNI"
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    _t_host=$(uri_host "$_t_addr")
+    printf '  hysteria2://%s@%s:%s?sni=%s&alpn=h3&insecure=1#hysteria2-v%s\n' \
+      "$HY2_PASSWORD" "$_t_host" "$HY2_PORT" "$SNI" "$_t_fam"
+  done << TARGETS
+$TARGETS
+TARGETS
   printf '  password    %s\n' "$HY2_PASSWORD"
   printf '  sni         %s\n' "$SNI"
 
   print_section "TUIC v5" "$TUIC_PORT/udp"
-  printf '  tuic://%s:%s@%s:%s?sni=%s&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=1#tuic\n' \
-    "$VLESS_UUID" "$HY2_PASSWORD" "$URI_SERVER" "$TUIC_PORT" "$SNI"
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    _t_host=$(uri_host "$_t_addr")
+    printf '  tuic://%s:%s@%s:%s?sni=%s&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=1#tuic-v%s\n' \
+      "$VLESS_UUID" "$HY2_PASSWORD" "$_t_host" "$TUIC_PORT" "$SNI" "$_t_fam"
+  done << TARGETS
+$TARGETS
+TARGETS
   printf '  uuid        %s\n' "$VLESS_UUID"
   printf '  password    %s\n' "$HY2_PASSWORD"
   printf '  sni         %s\n' "$SNI"
 
-  print_section "Snell v5" "$SNELL_PORT/tcp"
-  printf '  snell-v5 = snell, %s, %s, psk=%s, version=4, reuse=true\n' \
-    "$SERVER" "$SNELL_PORT" "$SNELL_PSK"
-  printf '  psk         %s\n' "$SNELL_PSK"
-
   print_section "Snell v6" "$SNELL_V6_PORT/tcp"
-  printf '  snell-v6 = snell, %s, %s, psk=%s, version=6, reuse=true\n' \
-    "$SERVER" "$SNELL_V6_PORT" "$SNELL_PSK"
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    printf '  snell-v6 = snell, %s, %s, psk=%s, version=6, reuse=true\n' \
+      "$_t_addr" "$SNELL_V6_PORT" "$SNELL_PSK"
+  done << TARGETS
+$TARGETS
+TARGETS
   printf '  psk         %s\n' "$SNELL_PSK"
 
   printf '\n%s========================================================%s\n\n' "$C_BOLD" "$C_RESET"
+}
+
+# Link-only output for --show: one importable entry per line, nothing else.
+show_links_only() {
+  load_credentials
+  build_link_targets || die "could not determine the server's public IP; set SERVER=<address>"
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    _t_host=$(uri_host "$_t_addr")
+    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#reality-v%s\n' \
+      "$VLESS_UUID" "$_t_host" "$VLESS_PORT" "$SNI" "$REALITY_PUBLIC" "$REALITY_SHORT_ID" "$_t_fam"
+  done << TARGETS
+$TARGETS
+TARGETS
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    _t_host=$(uri_host "$_t_addr")
+    printf 'hysteria2://%s@%s:%s?sni=%s&alpn=h3&insecure=1#hysteria2-v%s\n' \
+      "$HY2_PASSWORD" "$_t_host" "$HY2_PORT" "$SNI" "$_t_fam"
+  done << TARGETS
+$TARGETS
+TARGETS
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    _t_host=$(uri_host "$_t_addr")
+    printf 'tuic://%s:%s@%s:%s?sni=%s&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=1#tuic-v%s\n' \
+      "$VLESS_UUID" "$HY2_PASSWORD" "$_t_host" "$TUIC_PORT" "$SNI" "$_t_fam"
+  done << TARGETS
+$TARGETS
+TARGETS
+  while IFS=' ' read -r _t_fam _t_addr; do
+    [ -n "$_t_addr" ] || continue
+    printf 'snell-v6 = snell, %s, %s, psk=%s, version=6, reuse=true\n' \
+      "$_t_addr" "$SNELL_V6_PORT" "$SNELL_PSK"
+  done << TARGETS
+$TARGETS
+TARGETS
 }
 
 # Real IPs for China and LAN answers from 223.5.5.5, fake IPs for everything else,
@@ -910,7 +1175,7 @@ singbox_client_config() {
     {
       "type": "selector",
       "tag": "PROXY",
-      "outbounds": ["reality", "hysteria2", "tuic", "snell-v5", "snell-v6"],
+      "outbounds": ["reality", "hysteria2", "tuic", "snell-v6"],
       "default": "reality"
     },
     {
@@ -969,15 +1234,6 @@ singbox_client_config() {
         "insecure": true,
         "alpn": ["h3"]
       }
-    },
-    {
-      "type": "snell",
-      "tag": "snell-v5",
-      "server": "$SERVER",
-      "server_port": $SNELL_PORT,
-      "version": 4,
-      "psk": "$SNELL_PSK",
-      "reuse": true
     },
     {
       "type": "snell",
@@ -1129,14 +1385,6 @@ proxies:
     skip-cert-verify: true
     alpn:
       - h3
-  - name: snell-v5
-    type: snell
-    server: "$SERVER"
-    port: $SNELL_PORT
-    psk: "$SNELL_PSK"
-    version: 4
-    udp: true
-    reuse: true
 proxy-groups:
   - name: PROXY
     type: select
@@ -1144,7 +1392,6 @@ proxy-groups:
       - reality
       - hysteria2
       - tuic
-      - snell-v5
 rules:
   - IP-CIDR,10.0.0.0/8,DIRECT
   - IP-CIDR,127.0.0.0/8,DIRECT
@@ -1250,14 +1497,6 @@ proxies:
         - h3
       sni: "$SNI"
       skip_tls_verify: true
-  - snell:
-      name: snell-v5
-      server: "$SERVER"
-      port: $SNELL_PORT
-      psk: "$SNELL_PSK"
-      version: 4
-      udp_relay: true
-      reuse: true
 policy_groups:
   - select:
       name: PROXY
@@ -1265,7 +1504,6 @@ policy_groups:
         - reality
         - hysteria2
         - tuic
-        - snell-v5
 rules:
   - ip_cidr:
       match: 10.0.0.0/8
@@ -1299,6 +1537,124 @@ rules:
 CONFIG
 }
 
+# Local firewall handling. Rules added by this script are tracked in
+# $FIREWALL_STATE_FILE so re-installs and --uninstall only touch our own rules.
+detect_firewall() {
+  FIREWALL=""
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    FIREWALL=ufw
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    FIREWALL=firewalld
+  elif command -v iptables >/dev/null 2>&1; then
+    if iptables -S INPUT 2>/dev/null | grep -v -e '^-P INPUT ACCEPT$' -e 'sing-box' | grep -q .; then
+      FIREWALL=iptables
+    fi
+  fi
+}
+
+current_firewall_rules() {
+  printf 'tcp %s\nudp %s\nudp %s\ntcp %s\n' "$VLESS_PORT" "$HY2_PORT" "$TUIC_PORT" "$SNELL_V6_PORT"
+}
+
+firewall_rule() {
+  _fw_action=$1
+  _fw_proto=$2
+  _fw_port=$3
+  case "$FIREWALL" in
+    ufw)
+      if [ "$_fw_action" = add ]; then
+        ufw allow "$_fw_port/$_fw_proto" >/dev/null 2>&1 || warn "ufw: could not allow $_fw_port/$_fw_proto"
+      else
+        ufw --force delete allow "$_fw_port/$_fw_proto" >/dev/null 2>&1 || true
+      fi
+      ;;
+    firewalld)
+      if [ "$_fw_action" = add ]; then
+        firewall-cmd --permanent --add-port="$_fw_port/$_fw_proto" >/dev/null 2>&1 || warn "firewalld: could not allow $_fw_port/$_fw_proto"
+      else
+        firewall-cmd --permanent --remove-port="$_fw_port/$_fw_proto" >/dev/null 2>&1 || true
+      fi
+      ;;
+    iptables)
+      for _fw_bin in iptables ip6tables; do
+        command -v "$_fw_bin" >/dev/null 2>&1 || continue
+        if [ "$_fw_action" = add ]; then
+          if ! "$_fw_bin" -C INPUT -p "$_fw_proto" --dport "$_fw_port" -m comment --comment sing-box -j ACCEPT >/dev/null 2>&1; then
+            "$_fw_bin" -I INPUT 1 -p "$_fw_proto" --dport "$_fw_port" -m comment --comment sing-box -j ACCEPT >/dev/null 2>&1 || \
+              warn "$_fw_bin: could not allow $_fw_port/$_fw_proto"
+          fi
+        else
+          _fw_n=0
+          while [ "$_fw_n" -lt 5 ] && "$_fw_bin" -C INPUT -p "$_fw_proto" --dport "$_fw_port" -m comment --comment sing-box -j ACCEPT >/dev/null 2>&1; do
+            "$_fw_bin" -D INPUT -p "$_fw_proto" --dport "$_fw_port" -m comment --comment sing-box -j ACCEPT >/dev/null 2>&1 || break
+            _fw_n=$((_fw_n + 1))
+          done
+        fi
+      done
+      ;;
+  esac
+}
+
+firewall_commit() {
+  case "$FIREWALL" in
+    firewalld)
+      firewall-cmd --reload >/dev/null 2>&1 || warn "firewalld: reload failed"
+      ;;
+    iptables)
+      if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || warn "iptables: netfilter-persistent save failed"
+      elif [ -x /etc/init.d/iptables ] && command -v rc-service >/dev/null 2>&1; then
+        rc-service iptables save >/dev/null 2>&1 || warn "iptables: rc-service iptables save failed"
+        if [ -x /etc/init.d/ip6tables ]; then
+          rc-service ip6tables save >/dev/null 2>&1 || true
+        fi
+      else
+        warn "iptables rules are active now but may not survive a reboot; persist them with your distribution's tool"
+      fi
+      ;;
+  esac
+}
+
+open_firewall() {
+  detect_firewall
+  if [ -z "$FIREWALL" ]; then
+    warn "no active local firewall detected; open TCP $VLESS_PORT, UDP $HY2_PORT, UDP $TUIC_PORT, TCP $SNELL_V6_PORT in your cloud security group if needed"
+    return 0
+  fi
+  _fw_rules=$(current_firewall_rules)
+  if [ -f "$FIREWALL_STATE_FILE" ]; then
+    while read -r _old_proto _old_port; do
+      [ -n "$_old_proto" ] && [ -n "$_old_port" ] || continue
+      if ! printf '%s\n' "$_fw_rules" | grep -qx "$_old_proto $_old_port"; then
+        firewall_rule remove "$_old_proto" "$_old_port"
+      fi
+    done < "$FIREWALL_STATE_FILE"
+  fi
+  printf '%s\n' "$_fw_rules" | while read -r _fw_proto _fw_port; do
+    [ -n "$_fw_proto" ] || continue
+    firewall_rule add "$_fw_proto" "$_fw_port"
+  done
+  firewall_commit
+  ( umask 077; mkdir -p "$BASE_DIR"; printf '%s\n' "$_fw_rules" > "$FIREWALL_STATE_FILE" )
+  ok "firewall allowed: TCP $VLESS_PORT, UDP $HY2_PORT, UDP $TUIC_PORT, TCP $SNELL_V6_PORT ($FIREWALL)"
+}
+
+close_firewall() {
+  detect_firewall
+  if [ -f "$FIREWALL_STATE_FILE" ]; then
+    if [ -n "$FIREWALL" ]; then
+      while read -r _old_proto _old_port; do
+        [ -n "$_old_proto" ] && [ -n "$_old_port" ] || continue
+        firewall_rule remove "$_old_proto" "$_old_port"
+      done < "$FIREWALL_STATE_FILE"
+      firewall_commit
+      ok "removed firewall rules added by sing-box installer"
+    fi
+    rm -f "$FIREWALL_STATE_FILE"
+  fi
+  return 0
+}
+
 write_client_file() {
   client_file="$BASE_DIR/$1"
   touch "$client_file" && chmod 600 "$client_file" || die "could not create $client_file"
@@ -1307,8 +1663,16 @@ write_client_file() {
 
 write_client_configs() {
   load_credentials
-  detect_server
-  if [ "$SERVER" = "<your-server-ip>" ]; then
+  if [ -z "$SERVER" ]; then
+    detect_server
+    _wc_pref=${IP_FAMILY:-$CLIENT_FAMILY}
+    if [ "$_wc_pref" = 4 ]; then
+      SERVER=${SERVER_IPV4:-$SERVER_IPV6}
+    else
+      SERVER=${SERVER_IPV6:-$SERVER_IPV4}
+    fi
+  fi
+  if [ -z "$SERVER" ]; then
     warn "could not detect this server's public IP; client configs were not written"
     return 1
   fi
@@ -1355,7 +1719,8 @@ uninstall() {
     rm -f "$PID_FILE"
   fi
   stop_rotator
-  rm -rf "$CONF_DIR" "$OLD_CLIENT_DIR" "$LOG_DIR" "$BIN_PATH" "$PID_FILE" "$ROTATOR_PID_FILE" "$BASE_DIR"/dl.*
+  close_firewall
+  rm -rf "$CONF_DIR" "$OLD_CLIENT_DIR" "$LOG_DIR" "$BIN_PATH" "$PID_FILE" "$ROTATOR_PID_FILE" "$MODE_FILE" "$FIREWALL_STATE_FILE" "$BASE_DIR"/dl.*
   for client_file in $CLIENT_FILES; do
     rm -f "$BASE_DIR/$client_file"
   done
@@ -1374,6 +1739,16 @@ do_install() {
   ensure_dirs
   generate_credentials
 
+  if load_existing_ports; then
+    :
+  else
+    allocate_ports
+  fi
+
+  printf '%s\n' "$VARIANT" > "$MODE_FILE"
+  chmod 0644 "$MODE_FILE"
+  log "mode $VARIANT (client IPv$CLIENT_FAMILY preferred, outbound IPv$OUTBOUND_FAMILY preferred)"
+
   log "writing configuration to $CONF_FILE"
   write_config
 
@@ -1388,10 +1763,11 @@ do_install() {
 
   stop_existing
   install_service
+  open_firewall
   log "starting sing-box"
   start_service
   verify_listening
-  show_links
+  show_links_detailed
   write_client_configs || warn "client configs were not written; try: $0 --client-config"
 }
 
@@ -1399,7 +1775,11 @@ case "$MODE" in
   install)   do_install ;;
   show)
     [ -f "$CONF_FILE" ] || die "no installation found at $CONF_FILE"
-    show_links
+    if [ "$DETAIL" -eq 1 ]; then
+      show_links_detailed
+    else
+      show_links_only
+    fi
     ;;
   client-config)
     [ -f "$CONF_FILE" ] || die "no installation found at $CONF_FILE"
