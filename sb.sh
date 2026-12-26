@@ -202,12 +202,19 @@ install_deps() (
       -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= \
       -o Acquire::Languages=none -o Acquire::GzipIndexes=true \
       -o Acquire::CompressionTypes::Order::=gz -o APT::Cache-Start=8388608
-    apt-get "$@" update -qq >/dev/null
-    apt-get "$@" install --download-only --no-install-recommends --no-upgrade \
-      -y -qq ca-certificates curl openssl jq >/dev/null
+    # A discontinued repository (for example bullseye-backports) makes apt-get
+    # update exit non-zero even though the main repos were fetched. Keep going
+    # with the lists that succeeded and report a clear error if install fails.
+    if ! apt-get "$@" update -qq >/dev/null; then
+      warn "apt-get update reported errors; continuing with available package lists"
+    fi
+    if ! apt-get "$@" install --download-only --no-install-recommends --no-upgrade \
+      -y -qq ca-certificates curl openssl jq >/dev/null; then
+      die "could not download dependencies with apt; remove discontinued entries such as bullseye-backports from /etc/apt/sources.list(.d), then retry"
+    fi
     set -- "$DEPS_TMP"/archives/*.deb
     if [ -f "$1" ]; then
-      dpkg -i "$@" >/dev/null
+      dpkg -i "$@" >/dev/null || die "could not install downloaded dependencies"
     fi
   else
     die "no supported package manager found; install curl, openssl and jq manually"
