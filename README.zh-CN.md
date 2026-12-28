@@ -83,9 +83,14 @@ sh sb.sh --uninstall      # 停止并移除安装内容及其防火墙规则
 
 ## TuneTCP 网络调优
 
-`tunetcp.sh`（TuneTCP v3.0.0）是本仓库附带的一个独立的 Linux TCP/UDP 网络调优脚本。它完全独立运行：`sb.sh` 不会自动调用它，可以根据需要单独应用或卸载，不影响 sing-box 的安装和管理。
+`tunetcp.sh`（基于 TuneTCP v3.0.0）是本仓库附带的一个独立的 Linux TCP/UDP 网络调优脚本。它完全独立运行：`sb.sh` 不会自动调用它，可以根据需要单独应用或卸载，不影响 sing-box 的安装和管理。
 
-它可以与 `sb.sh` 配合使用：先安装 sing-box，再使用推荐给代理场景的 `proxy` 配置调优内核网络栈。
+它可以与 `sb.sh` 配合使用：先安装 sing-box，再使用推荐给代理场景的 `proxy` 配置调优内核网络栈。`proxy` 配置默认面向跨境/高延迟链路和 sing-box 的 `Hysteria2`（QUIC/UDP）场景，同时也兼顾 `TUIC`、`REALITY`、`Snell`：
+
+- 自动探测 RTT / 抖动 / 丢包（可用 `-t <客户端IP>` 或 `-r <毫秒>` 覆盖），目标为 Anycast 或结果异常时会提示；`proxy` 调优默认始终生效，RTT `>= 150 ms` 时会明确提示进入高延迟代理场景；
+- 缓冲区按 `4x BDP` 计算（仍受内存档位上限约束，原为 `2x`），提高 TCP 默认缓冲区，并保留按丢包调整的 TCP 重传参数；
+- 提高 UDP 单 socket 最小缓冲区以及 `udp_mem` 水位余量（按最大缓冲区的 `6x`，原为 `4x`），适配 Hysteria2/QUIC 与 TUIC 的突发流量；
+- 仍会启用 `fq` + BBR、ECN 和 MTU 探测；`balanced` 保持原有保守默认值不变。
 
 一键下载并按默认配置执行（推荐 `proxy` 配置，非交互）：
 
@@ -102,7 +107,7 @@ sh tunetcp.sh -p proxy -y                 # 应用调优（proxy 配置）
 sh tunetcp.sh --uninstall                 # 按安装前快照恢复
 ```
 
-- 配置：`balanced`（TuneTCP 默认）和 `proxy`。
+- 配置：`balanced`（TuneTCP 默认）和 `proxy`（推荐给跨境/高延迟 sing-box 服务器）。
 - TuneTCP 会在 `/var/lib/tunetcp/` 保存安装前快照，`--uninstall` 会恢复原始 sysctl 值和 qdisc。
 - 执行 `sh sb.sh --uninstall` 只清理 sing-box，不会撤销 TuneTCP；如需恢复请另行运行 `sh tunetcp.sh --uninstall`。
 

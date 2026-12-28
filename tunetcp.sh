@@ -6,6 +6,7 @@ set -eu
 # - Strictly POSIX sh compliant (Debian/Ubuntu/RHEL/Fedora/Alpine BusyBox)
 # - Dual-stack aware (IPv4 + IPv6, IPv4-only, IPv6-only)
 # - Profiles: balanced (default) | proxy
+# - Local proxy profile: cross-border/high-latency links + Hysteria2/QUIC UDP
 # - Anti-WARP physical interface & native RTT detection
 # - Read-only --dry-run / --status, line-only conflict handling, true --uninstall
 # - Multi-queue mq qdisc protection and optional conntrack / RPS+XPS / VM modules
@@ -106,6 +107,9 @@ UDP_MEM=""
 SOMAXCONN="16384"
 NETDEV_BACKLOG="65535"
 MAX_TW_BUCKETS="131072"
+TCP_RMEM_DEF="131072"
+TCP_WMEM_DEF="65536"
+PROXY_HIGH_RTT_MS="150"
 TCP_SYN_RETRIES="4"
 TCP_SYNACK_RETRIES="4"
 TCP_RETRIES2="10"
@@ -294,7 +298,7 @@ Options:
   -r, --rtt <ms>           RTT latency in ms (default: auto-detect)
   --max-mb <4|8|16|32|64>  Override buffer max bucket size in MiB
   -t, --target <IP>        Explicit native IPv4/IPv6 RTT test target
-  -p, --profile <name>     Tuning profile: balanced (default) | proxy
+  -p, --profile <name>     Tuning profile: balanced (default) | proxy (high-latency/Hysteria2-QUIC friendly)
   --with-conntrack         Tune nf_conntrack + hashsize (only if already loaded)
   --with-rps               Configure RPS/RFS + 1:1 XPS with persistence
   --with-vm                Tune fs.file-max and vm.swappiness/dirty_*
@@ -793,13 +797,14 @@ bucket_le_mb() {
     fi
 }
 
-# Ensures udp_mem upper threshold >= max(4 * max_bytes, existing_high_when_reasonable)
+# Ensures udp_mem upper threshold >= max(factor * max_bytes, existing_high_when_reasonable)
 calc_udp_mem() {
     _cum_mem_bytes="$1"
     _cum_max_bytes="$2"
     _cum_pagesize="$3"
     _cum_tier="$4"
     _cum_existing_high="${5:-0}"
+    _cum_factor="${6:-4}"
 
     _cum_total_pages=$(awk -v m="$_cum_mem_bytes" -v ps="$_cum_pagesize" 'BEGIN { printf "%.0f\n", m / ps }')
     case "$_cum_tier" in
@@ -810,7 +815,8 @@ calc_udp_mem() {
     esac
 
     _cum_hi_pages=$(awk -v p="$_cum_total_pages" -v pct="$_cum_hi_pct" 'BEGIN { printf "%.0f\n", p * pct }')
-    _cum_floor_pages=$(awk -v b="$_cum_max_bytes" -v ps="$_cum_pagesize" 'BEGIN { f = int((4 * b + ps - 1) / ps); printf "%d\n", f }')
+    _cum_floor_pages=$(awk -v b="$_cum_max_bytes" -v ps="$_cum_pagesize" -v f="$_cum_factor" \
+        'BEGIN { f = int((f * b + ps - 1) / ps); printf "%d\n", f }')
 
     if awk -v h="$_cum_hi_pages" -v f="$_cum_floor_pages" 'BEGIN { exit (h < f) ? 0 : 1 }'; then
         _cum_hi_pages="$_cum_floor_pages"
@@ -847,7 +853,13 @@ calculate_params() {
     get_mem_tier "$MEM_G"
     MEM_BYTES=$(awk -v g="$MEM_G" 'BEGIN { printf "%.0f\n", g * 1024 * 1024 * 1024 }')
     BDP_BYTES=$(awk -v bw="$BW_Mbps" -v rtt="$RTT_ms" 'BEGIN { printf "%.0f\n", bw * 125 * rtt }')
-    _cp_two_bdp=$(awk -v b="$BDP_BYTES" 'BEGIN { printf "%.0f\n", b * 2 }')
+    _cp_bdp_mult="2"
+    if [ "$PROFILE" = "proxy" ]; then
+        # Proxy links carry bursty multiplexed TCP and UDP/QUIC; target 4x BDP
+        # instead of 2x before applying the RAM/tier cap.
+        _cp_bdp_mult="4"
+    fi
+    _cp_buf_target=$(awk -v b="$BDP_BYTES" -v m="$_cp_bdp_mult" 'BEGIN { printf "%.0f\n", b * m }')
 
     case "$MEM_TIER" in
         low)    RAM_PCT="0.02"; CAP_MB="8" ;;
@@ -862,7 +874,7 @@ calculate_params() {
     else
         _cp_ram_bytes=$(awk -v m="$MEM_BYTES" -v p="$RAM_PCT" 'BEGIN { printf "%.0f\n", m * p }')
         _cp_cap_bytes=$(awk -v c="$CAP_MB" 'BEGIN { printf "%.0f\n", c * 1024 * 1024 }')
-        _cp_raw=$(awk -v a="$_cp_two_bdp" -v b="$_cp_ram_bytes" -v c="$_cp_cap_bytes" \
+        _cp_raw=$(awk -v a="$_cp_buf_target" -v b="$_cp_ram_bytes" -v c="$_cp_cap_bytes" \
             'BEGIN { m = a; if (b < m) m = b; if (c < m) m = c; printf "%.0f\n", m }')
         _cp_raw_mb=$(awk -v r="$_cp_raw" 'BEGIN { printf "%d\n", int(r / 1024 / 1024) }')
         MAX_MB=$(bucket_le_mb "$_cp_raw_mb")
@@ -922,6 +934,30 @@ calculate_params() {
             medium) SOMAXCONN="16384" ;;
             high)   SOMAXCONN="65535" ;;
         esac
+    fi
+
+    _cp_high_latency=0
+    if [ "$PROFILE" = "proxy" ] && awk -v r="$RTT_ms" -v t="$PROXY_HIGH_RTT_MS" 'BEGIN { exit (r >= t) ? 0 : 1 }'; then
+        _cp_high_latency=1
+    fi
+
+    # Proxy profile targets cross-border/high-latency links and sing-box
+    # Hysteria2 (QUIC/UDP) first, while keeping the same RAM tier caps.
+    if [ "$PROFILE" = "proxy" ]; then
+        if [ "$MEM_TIER" = "low" ]; then
+            DEF_BUF="262144"
+            UDP_BUF_MIN="65536"
+        else
+            UDP_BUF_MIN="131072"
+        fi
+        TCP_RMEM_DEF="262144"
+        TCP_WMEM_DEF="262144"
+        if [ "$_cp_high_latency" = "1" ]; then
+            note "High-latency proxy tuning (RTT ${RTT_ms} ms >= ${PROXY_HIGH_RTT_MS} ms): Hysteria2/QUIC UDP + cross-border TCP"
+        fi
+    else
+        TCP_RMEM_DEF="131072"
+        TCP_WMEM_DEF="65536"
     fi
 
     if [ "$BW_Mbps" -ge 10000 ]; then
@@ -988,7 +1024,12 @@ calculate_params() {
     if [ -n "$_cp_ex_udp" ]; then
         _cp_ex_udp_hi=$(printf '%s' "$_cp_ex_udp" | awk '{print $3}')
     fi
-    UDP_MEM=$(calc_udp_mem "$MEM_BYTES" "$MAX_BYTES" "$PAGESIZE" "$MEM_TIER" "${_cp_ex_udp_hi:-0}")
+    if [ "$PROFILE" = "proxy" ]; then
+        _cp_udp_factor="6"
+    else
+        _cp_udp_factor="4"
+    fi
+    UDP_MEM=$(calc_udp_mem "$MEM_BYTES" "$MAX_BYTES" "$PAGESIZE" "$MEM_TIER" "${_cp_ex_udp_hi:-0}" "$_cp_udp_factor")
 
     # Safe conntrack ceiling (max 8% RAM / 350 bytes per entry)
     if [ "$WITH_CONNTRACK" = "1" ]; then
@@ -1035,6 +1076,9 @@ render_sysctl_config() {
 # Inputs: MEM=${MEM_G}GiB (${MEM_TIER}), BW=${BW_Mbps}Mbps, RTT=${RTT_ms}ms, PAGESIZE=${PAGESIZE}
 # BDP: ${BDP_BYTES} bytes (~${_rsc_bdp_mb} MB) | Buffer Max: ${MAX_MB_DISPLAY} MB (${MAX_BYTES} bytes)
 EOF
+    if [ "$PROFILE" = "proxy" ]; then
+        printf '# Profile focus: cross-border/high-latency + Hysteria2/QUIC UDP resources\n'
+    fi
     if [ -n "$RTT_TARGET" ]; then
         printf '# RTT Target: %s | Jitter: %s ms | Loss: %s%%\n' "$RTT_TARGET" "${RTT_JITTER:-N/A}" "${RTT_LOSS:-0}"
     fi
@@ -1058,8 +1102,8 @@ EOF
     emit_sysctl "net.core.optmem_max" "$OPTMEM_MAX"
 
     printf '\n# --- TCP Buffers & Core Behavior (IPv4 + IPv6 shared) ---\n'
-    emit_sysctl "net.ipv4.tcp_rmem" "4096 131072 ${MAX_BYTES}"
-    emit_sysctl "net.ipv4.tcp_wmem" "4096 65536 ${MAX_BYTES}"
+    emit_sysctl "net.ipv4.tcp_rmem" "4096 ${TCP_RMEM_DEF} ${MAX_BYTES}"
+    emit_sysctl "net.ipv4.tcp_wmem" "4096 ${TCP_WMEM_DEF} ${MAX_BYTES}"
     emit_sysctl "net.ipv4.tcp_moderate_rcvbuf" "1"
     emit_sysctl "net.ipv4.tcp_slow_start_after_idle" "0"
     emit_sysctl "net.ipv4.tcp_mtu_probing" "1"
@@ -1094,7 +1138,7 @@ EOF
     emit_sysctl "net.core.netdev_budget" "600"
     emit_sysctl "net.core.netdev_budget_usecs" "8000"
 
-    printf '\n# --- UDP Optimization (QUIC / WireGuard / HTTP3) ---\n'
+    printf '\n# --- UDP Optimization (Hysteria2 / QUIC / TUIC / WireGuard / HTTP3) ---\n'
     emit_sysctl "net.ipv4.udp_rmem_min" "$UDP_BUF_MIN"
     emit_sysctl "net.ipv4.udp_wmem_min" "$UDP_BUF_MIN"
     emit_sysctl "net.ipv4.udp_mem" "$UDP_MEM"
@@ -1896,6 +1940,9 @@ main() {
 
     printf '\n==== [ TuneTCP v%s Applied ] ====\n' "$VERSION"
     printf '  Profile / Stack : %s / %s\n' "$PROFILE" "$STACK_MODE"
+    if [ "$PROFILE" = "proxy" ]; then
+        printf '  Proxy focus     : cross-border/high-latency + Hysteria2/QUIC\n'
+    fi
     printf '  Mem / Tier / PG : %s GiB (%s) / %s B\n' "$MEM_G" "$MEM_TIER" "$PAGESIZE"
     printf '  BW / RTT / Max  : %s Mbps / %s ms / %s MB\n' "$BW_Mbps" "$RTT_ms" "$MAX_MB_DISPLAY"
     if [ -n "$RTT_TARGET" ]; then

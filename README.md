@@ -83,9 +83,14 @@ Ports are not hardcoded. On first install the script picks four distinct, curren
 
 ## TuneTCP network tuning
 
-`tunetcp.sh` (TuneTCP v3.0.0) is an independent Linux TCP/UDP tuning script included in this repository. It is fully standalone: `sb.sh` does not run it automatically, and you can apply or uninstall it separately from sing-box.
+`tunetcp.sh` (based on TuneTCP v3.0.0) is an independent Linux TCP/UDP tuning script included in this repository. It is fully standalone: `sb.sh` does not run it automatically, and you can apply or uninstall it separately from sing-box.
 
-It can be used together with `sb.sh`: install sing-box first, then tune the kernel network stack with the `proxy` profile recommended for proxy servers.
+It can be used together with `sb.sh`: install sing-box first, then tune the kernel network stack with the `proxy` profile recommended for proxy servers. The `proxy` profile is tuned by default for cross-border/high-latency links and sing-box `Hysteria2` (QUIC/UDP), and also benefits `TUIC` and `REALITY`/`Snell`:
+
+- auto-detects RTT/jitter/loss (use `-t <client-ip>` or `-r <ms>` to override) and warns when the target is Anycast/inaccurate; the proxy tuning is always applied, and RTT `>= 150 ms` prints an explicit high-latency proxy notice;
+- sizes socket buffers to `4x BDP` (capped by RAM tier) instead of `2x`, raises TCP default buffers, and keeps loss-aware TCP retry settings;
+- raises UDP per-socket minimum buffers and the `udp_mem` watermark headroom (`6x` max buffer instead of `4x`) for Hysteria2/QUIC and TUIC burst traffic;
+- still installs `fq` + BBR, enables ECN/MTU probing, and keeps `balanced` unchanged as the conservative default.
 
 One-line download and apply (recommended `proxy` profile, non-interactive):
 
@@ -102,7 +107,7 @@ sh tunetcp.sh -p proxy -y                 # apply tuning (profile: proxy)
 sh tunetcp.sh --uninstall                 # restore the pre-change snapshot
 ```
 
-- Profiles: `balanced` (default in TuneTCP) and `proxy`.
+- Profiles: `balanced` (default in TuneTCP) and `proxy` (recommended for cross-border/high-latency sing-box servers).
 - TuneTCP saves a snapshot under `/var/lib/tunetcp/`; `--uninstall` restores the original sysctl values and qdisc.
 - Running `sh sb.sh --uninstall` only removes sing-box and does not undo TuneTCP. Run `sh tunetcp.sh --uninstall` separately if needed.
 
