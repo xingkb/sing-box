@@ -26,6 +26,8 @@ curl -fsSL https://raw.githubusercontent.com/xingkb/sing-box/main/sb.sh -o sb.sh
 
 The default mode is `64` (client links prefer IPv6, outbound prefers IPv4). Install output includes both IPv4 and IPv6 links when both are available.
 
+`sb.sh` only installs and manages sing-box. Network tuning with the separate [TuneTCP](#tunetcp-network-tuning) script is optional and can be used alongside sing-box.
+
 ### Mode
 
 `sh sb.sh <mode>` selects address preferences. The first digit is the preferred address family for client configs and link order; the second digit is the server's outbound/DNS preference, including the REALITY handshake.
@@ -79,6 +81,31 @@ sh sb.sh --uninstall      # stop and remove the installation and its firewall ru
 
 Ports are not hardcoded. On first install the script picks four distinct, currently unused ports from `50000-59999` using the system RNG and checks `/proc/net/*` for bound ports. Ports are saved in `config.json`; re-installing keeps them when they are still valid. The same ports are used for the service and the firewall rules.
 
+## TuneTCP network tuning
+
+`tunetcp.sh` (TuneTCP v3.0.0) is an independent Linux TCP/UDP tuning script included in this repository. It is fully standalone: `sb.sh` does not run it automatically, and you can apply or uninstall it separately from sing-box.
+
+It can be used together with `sb.sh`: install sing-box first, then tune the kernel network stack with the `proxy` profile recommended for proxy servers.
+
+One-line download and apply (recommended `proxy` profile, non-interactive):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xingkb/sing-box/main/tunetcp.sh -o tunetcp.sh && sh tunetcp.sh -p proxy -y
+```
+
+Other common commands:
+
+```sh
+sh tunetcp.sh --status                    # read-only status
+sh tunetcp.sh --dry-run -p proxy          # preview changes without writing
+sh tunetcp.sh -p proxy -y                 # apply tuning (profile: proxy)
+sh tunetcp.sh --uninstall                 # restore the pre-change snapshot
+```
+
+- Profiles: `balanced` (default in TuneTCP) and `proxy`.
+- TuneTCP saves a snapshot under `/var/lib/tunetcp/`; `--uninstall` restores the original sysctl values and qdisc.
+- Running `sh sb.sh --uninstall` only removes sing-box and does not undo TuneTCP. Run `sh tunetcp.sh --uninstall` separately if needed.
+
 ## Firewall and verification
 
 - The script detects and opens the local firewall automatically:
@@ -86,7 +113,12 @@ Ports are not hardcoded. On first install the script picks four distinct, curren
   - **firewalld**: `firewall-cmd --permanent --add-port=<port>/<proto>` + reload
   - **iptables/ip6tables**: INPUT ACCEPT rules tagged `sing-box`; persistence via `netfilter-persistent save` or OpenRC `iptables save` when available
   - Rules added by the script are removed on `--uninstall`, and stale ports are cleaned up if ports change.
-- If no active local firewall is detected, the script prints a warning with the ports to open. **Cloud security groups / provider firewalls must still be opened manually** for TCP `VLESS_PORT`, UDP `HY2_PORT`, UDP `TUIC_PORT`, TCP `SNELL_V6_PORT`.
+- **Outbound SMTP blocking**: when a local firewall is active, the same firewall pass also denies outbound TCP `25`, `465`, and `587`:
+  - **ufw**: `ufw deny out 25/tcp`, `ufw deny out 465/tcp`, `ufw deny out 587/tcp`
+  - **firewalld**: permanent direct `OUTPUT` DROP rules for TCP ports 25, 465, and 587 (IPv4 and IPv6), applied with reload
+  - **iptables/ip6tables**: `OUTPUT` DROP rules tagged `sing-box`; persisted together with the allow rules
+  - Set `BLOCK_MAIL_PORTS=0 sh sb.sh` to skip blocking or remove rules previously added by the script. Pre-existing rules are left untouched, and `--uninstall` only removes rules added here.
+- If no active local firewall is detected, the script prints a warning with the ports to open and notes that outbound SMTP ports were not blocked. **Cloud security groups / provider firewalls must still be opened manually** for TCP `VLESS_PORT`, UDP `HY2_PORT`, UDP `TUIC_PORT`, TCP `SNELL_V6_PORT`.
 - The downloaded sing-box archive is verified against the SHA-256 asset digest from the GitHub Release API before extraction. If the digest cannot be fetched (for example API rate limiting), set a token: `GITHUB_TOKEN=... sh sb.sh`.
 
 ## Client configs

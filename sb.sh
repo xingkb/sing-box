@@ -27,6 +27,9 @@ BASE_DIR="${SING_BOX_HOME:-/root/sing-box}"
 BIN_PATH="$BASE_DIR/sing-box"
 MODE_FILE="$BASE_DIR/mode"
 FIREWALL_STATE_FILE="$BASE_DIR/firewall-ports"
+FIREWALL_DENY_STATE_FILE="$BASE_DIR/firewall-deny-out"
+MAIL_PORTS="25 465 587"
+BLOCK_MAIL_PORTS="${BLOCK_MAIL_PORTS:-1}"
 
 CONF_DIR="$BASE_DIR/conf"
 LOG_DIR="$BASE_DIR/logs"
@@ -111,6 +114,8 @@ Examples:
 Ports are chosen randomly from 50000-59999 and kept on re-install.
 The local firewall (ufw, firewalld or iptables) is opened automatically
 when one is active. Cloud security groups must still be opened manually.
+When a local firewall is active, outbound TCP 25, 465 and 587 are denied too
+(set BLOCK_MAIL_PORTS=0 to skip or remove them).
 Client configs are written to the state directory and contain credentials.
 Always installs the latest stable sing-box release; re-running upgrades it.
 Downloaded archives are verified against the release SHA-256 digest.
@@ -1563,6 +1568,13 @@ current_firewall_rules() {
   printf 'tcp %s\nudp %s\nudp %s\ntcp %s\n' "$VLESS_PORT" "$HY2_PORT" "$TUIC_PORT" "$SNELL_V6_PORT"
 }
 
+current_firewall_deny_rules() {
+  [ "$BLOCK_MAIL_PORTS" = 1 ] || return 0
+  for _fdr_port in $MAIL_PORTS; do
+    printf 'tcp %s\n' "$_fdr_port"
+  done
+}
+
 firewall_rule() {
   _fw_action=$1
   _fw_proto=$2
@@ -1622,10 +1634,105 @@ firewall_commit() {
   esac
 }
 
+firewall_deny_exists() {
+  _fde_proto=$1
+  _fde_port=$2
+  case "$FIREWALL" in
+    ufw)
+      if LC_ALL=C ufw show added 2>/dev/null | grep -Fqx "ufw deny out $_fde_port/$_fde_proto"; then
+        return 0
+      fi
+      LC_ALL=C ufw status 2>/dev/null | awk -v target="$_fde_port/$_fde_proto" '
+        $1 == target && $2 == "DENY" && $3 == "OUT" { found = 1 }
+        END { exit !found }
+      '
+      ;;
+    firewalld)
+      for _fde_family in ipv4 ipv6; do
+        if firewall-cmd --permanent --direct --query-rule "$_fde_family" filter OUTPUT 0 \
+          -p "$_fde_proto" --dport "$_fde_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1; then
+          return 0
+        fi
+      done
+      return 1
+      ;;
+    iptables)
+      for _fde_bin in iptables ip6tables; do
+        command -v "$_fde_bin" >/dev/null 2>&1 || continue
+        if "$_fde_bin" -C OUTPUT -p "$_fde_proto" --dport "$_fde_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1; then
+          return 0
+        fi
+      done
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+firewall_deny_rule() {
+  _fdr_action=$1
+  _fdr_proto=$2
+  _fdr_port=$3
+  case "$FIREWALL" in
+    ufw)
+      if [ "$_fdr_action" = add ]; then
+        LC_ALL=C ufw deny out "$_fdr_port/$_fdr_proto" >/dev/null 2>&1 || {
+          warn "ufw: could not deny out $_fdr_port/$_fdr_proto"
+          return 1
+        }
+      else
+        LC_ALL=C ufw --force delete deny out "$_fdr_port/$_fdr_proto" >/dev/null 2>&1 || true
+      fi
+      ;;
+    firewalld)
+      _fdr_ok=1
+      for _fdr_family in ipv4 ipv6; do
+        if [ "$_fdr_action" = add ]; then
+          if ! firewall-cmd --permanent --direct --query-rule "$_fdr_family" filter OUTPUT 0 \
+            -p "$_fdr_proto" --dport "$_fdr_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1; then
+            firewall-cmd --permanent --direct --add-rule "$_fdr_family" filter OUTPUT 0 \
+              -p "$_fdr_proto" --dport "$_fdr_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1 || {
+                if [ "$_fdr_family" = ipv4 ]; then
+                  warn "firewalld: could not deny out $_fdr_port/$_fdr_proto"
+                  _fdr_ok=0
+                fi
+              }
+          fi
+        else
+          firewall-cmd --permanent --direct --remove-rule "$_fdr_family" filter OUTPUT 0 \
+            -p "$_fdr_proto" --dport "$_fdr_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1 || true
+        fi
+      done
+      [ "$_fdr_ok" -eq 1 ]
+      ;;
+    iptables)
+      _fdr_ok=1
+      for _fdr_bin in iptables ip6tables; do
+        command -v "$_fdr_bin" >/dev/null 2>&1 || continue
+        if [ "$_fdr_action" = add ]; then
+          if ! "$_fdr_bin" -C OUTPUT -p "$_fdr_proto" --dport "$_fdr_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1; then
+            "$_fdr_bin" -I OUTPUT 1 -p "$_fdr_proto" --dport "$_fdr_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1 || {
+              warn "$_fdr_bin: could not deny out $_fdr_port/$_fdr_proto"
+              _fdr_ok=0
+            }
+          fi
+        else
+          _fdr_n=0
+          while [ "$_fdr_n" -lt 5 ] && "$_fdr_bin" -C OUTPUT -p "$_fdr_proto" --dport "$_fdr_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1; do
+            "$_fdr_bin" -D OUTPUT -p "$_fdr_proto" --dport "$_fdr_port" -m comment --comment sing-box -j DROP >/dev/null 2>&1 || break
+            _fdr_n=$((_fdr_n + 1))
+          done
+        fi
+      done
+      [ "$_fdr_ok" -eq 1 ]
+      ;;
+  esac
+}
+
 open_firewall() {
   detect_firewall
   if [ -z "$FIREWALL" ]; then
-    warn "no active local firewall detected; open TCP $VLESS_PORT, UDP $HY2_PORT, UDP $TUIC_PORT, TCP $SNELL_V6_PORT in your cloud security group if needed"
+    warn "no active local firewall detected; open TCP $VLESS_PORT, UDP $HY2_PORT, UDP $TUIC_PORT, TCP $SNELL_V6_PORT in your cloud security group if needed; outbound SMTP ports $MAIL_PORTS were not blocked"
     return 0
   fi
   _fw_rules=$(current_firewall_rules)
@@ -1641,24 +1748,81 @@ open_firewall() {
     [ -n "$_fw_proto" ] || continue
     firewall_rule add "$_fw_proto" "$_fw_port"
   done
+
+  _fw_deny_rules=$(current_firewall_deny_rules)
+  if [ -f "$FIREWALL_DENY_STATE_FILE" ]; then
+    while read -r _old_proto _old_port; do
+      [ -n "$_old_proto" ] && [ -n "$_old_port" ] || continue
+      if ! printf '%s\n' "$_fw_deny_rules" | grep -qx "$_old_proto $_old_port"; then
+        firewall_deny_rule remove "$_old_proto" "$_old_port" || true
+      fi
+    done < "$FIREWALL_DENY_STATE_FILE"
+  fi
+  _fw_deny_state=""
+  if [ -n "$_fw_deny_rules" ]; then
+    while IFS= read -r _fw_deny_rule; do
+      [ -n "$_fw_deny_rule" ] || continue
+      _fw_deny_proto=${_fw_deny_rule% *}
+      _fw_deny_port=${_fw_deny_rule#* }
+      _fw_deny_pair="$_fw_deny_proto $_fw_deny_port"
+      if [ -f "$FIREWALL_DENY_STATE_FILE" ] && grep -qx "$_fw_deny_pair" "$FIREWALL_DENY_STATE_FILE"; then
+        firewall_deny_rule add "$_fw_deny_proto" "$_fw_deny_port" || true
+        _fw_deny_state="${_fw_deny_state}${_fw_deny_pair}
+"
+      elif firewall_deny_exists "$_fw_deny_proto" "$_fw_deny_port"; then
+        :
+      elif firewall_deny_rule add "$_fw_deny_proto" "$_fw_deny_port"; then
+        _fw_deny_state="${_fw_deny_state}${_fw_deny_pair}
+"
+      fi
+    done << DENY_RULES
+$_fw_deny_rules
+DENY_RULES
+  fi
+
   firewall_commit
-  ( umask 077; mkdir -p "$BASE_DIR"; printf '%s\n' "$_fw_rules" > "$FIREWALL_STATE_FILE" )
+  (
+    umask 077
+    mkdir -p "$BASE_DIR"
+    printf '%s\n' "$_fw_rules" > "$FIREWALL_STATE_FILE"
+    if [ -n "$_fw_deny_state" ]; then
+      printf '%s' "$_fw_deny_state" > "$FIREWALL_DENY_STATE_FILE"
+    else
+      rm -f "$FIREWALL_DENY_STATE_FILE"
+    fi
+  )
   ok "firewall allowed: TCP $VLESS_PORT, UDP $HY2_PORT, UDP $TUIC_PORT, TCP $SNELL_V6_PORT ($FIREWALL)"
+  if [ -n "$_fw_deny_rules" ]; then
+    ok "firewall denied outbound: TCP 25, 465, 587 ($FIREWALL)"
+  elif [ "$BLOCK_MAIL_PORTS" != 1 ]; then
+    warn "outbound SMTP blocking disabled (BLOCK_MAIL_PORTS=$BLOCK_MAIL_PORTS)"
+  fi
 }
 
 close_firewall() {
   detect_firewall
-  if [ -f "$FIREWALL_STATE_FILE" ]; then
-    if [ -n "$FIREWALL" ]; then
+  _fw_removed=0
+  if [ -n "$FIREWALL" ]; then
+    if [ -f "$FIREWALL_STATE_FILE" ]; then
       while read -r _old_proto _old_port; do
         [ -n "$_old_proto" ] && [ -n "$_old_port" ] || continue
         firewall_rule remove "$_old_proto" "$_old_port"
       done < "$FIREWALL_STATE_FILE"
+      _fw_removed=1
+    fi
+    if [ -f "$FIREWALL_DENY_STATE_FILE" ]; then
+      while read -r _old_proto _old_port; do
+        [ -n "$_old_proto" ] && [ -n "$_old_port" ] || continue
+        firewall_deny_rule remove "$_old_proto" "$_old_port" || true
+      done < "$FIREWALL_DENY_STATE_FILE"
+      _fw_removed=1
+    fi
+    if [ "$_fw_removed" -eq 1 ]; then
       firewall_commit
       ok "removed firewall rules added by sing-box installer"
     fi
-    rm -f "$FIREWALL_STATE_FILE"
   fi
+  rm -f "$FIREWALL_STATE_FILE" "$FIREWALL_DENY_STATE_FILE"
   return 0
 }
 

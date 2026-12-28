@@ -26,6 +26,8 @@ curl -fsSL https://raw.githubusercontent.com/xingkb/sing-box/main/sb.sh -o sb.sh
 
 默认模式为 `64`（客户端链接优先 IPv6，出站优先 IPv4）。当 IPv4 和 IPv6 都可用时，安装输出会同时包含两种链接。
 
+`sb.sh` 只负责安装和管理 sing-box。使用独立的 [TuneTCP](#tunetcp-网络调优) 脚本进行网络调优是可选需求，可以与 sing-box 配合使用。
+
 ### 模式
 
 `sh sb.sh <mode>` 用于选择地址偏好。第一位是客户端配置和链接顺序偏好的地址族；第二位是服务端出站/DNS 偏好，其中也包括 REALITY 握手。
@@ -79,6 +81,31 @@ sh sb.sh --uninstall      # 停止并移除安装内容及其防火墙规则
 
 端口不是硬编码的。首次安装时，脚本使用系统随机数从 `50000-59999` 中选择四个互不重复且当前未被使用的端口，并通过 `/proc/net/*` 检查端口占用情况。端口保存在 `config.json` 中；重新安装时如果端口仍然合法就会继续使用。服务和防火墙规则使用同一组端口。
 
+## TuneTCP 网络调优
+
+`tunetcp.sh`（TuneTCP v3.0.0）是本仓库附带的一个独立的 Linux TCP/UDP 网络调优脚本。它完全独立运行：`sb.sh` 不会自动调用它，可以根据需要单独应用或卸载，不影响 sing-box 的安装和管理。
+
+它可以与 `sb.sh` 配合使用：先安装 sing-box，再使用推荐给代理场景的 `proxy` 配置调优内核网络栈。
+
+一键下载并按默认配置执行（推荐 `proxy` 配置，非交互）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xingkb/sing-box/main/tunetcp.sh -o tunetcp.sh && sh tunetcp.sh -p proxy -y
+```
+
+其他常用命令：
+
+```sh
+sh tunetcp.sh --status                    # 只读查看当前状态
+sh tunetcp.sh --dry-run -p proxy          # 仅预览，不写入
+sh tunetcp.sh -p proxy -y                 # 应用调优（proxy 配置）
+sh tunetcp.sh --uninstall                 # 按安装前快照恢复
+```
+
+- 配置：`balanced`（TuneTCP 默认）和 `proxy`。
+- TuneTCP 会在 `/var/lib/tunetcp/` 保存安装前快照，`--uninstall` 会恢复原始 sysctl 值和 qdisc。
+- 执行 `sh sb.sh --uninstall` 只清理 sing-box，不会撤销 TuneTCP；如需恢复请另行运行 `sh tunetcp.sh --uninstall`。
+
 ## 防火墙与校验
 
 - 脚本会自动检测并放行本机防火墙：
@@ -86,7 +113,12 @@ sh sb.sh --uninstall      # 停止并移除安装内容及其防火墙规则
   - **firewalld**：`firewall-cmd --permanent --add-port=<port>/<proto>`，然后 reload
   - **iptables/ip6tables**：添加带 `sing-box` 注释的 INPUT ACCEPT 规则；如可用，通过 `netfilter-persistent save` 或 OpenRC `iptables save` 持久化
   - `--uninstall` 会删除脚本添加的规则；端口变化时也会清理旧的端口规则。
-- 如果没有检测到活跃的本机防火墙，脚本会打印警告并提示需要放行的端口。**云安全组 / 云服务商防火墙仍需手动放行** TCP `VLESS_PORT`、UDP `HY2_PORT`、UDP `TUIC_PORT`、TCP `SNELL_V6_PORT`。
+- **默认屏蔽出站 SMTP 端口**：检测到活跃的本机防火墙时，会在放行入站端口的同时屏蔽出站 TCP `25`、`465`、`587`：
+  - **ufw**：`ufw deny out 25/tcp`、`ufw deny out 465/tcp`、`ufw deny out 587/tcp`
+  - **firewalld**：永久 direct `OUTPUT` DROP 规则（IPv4 和 IPv6），reload 后生效
+  - **iptables/ip6tables**：添加带 `sing-box` 注释的 `OUTPUT` DROP 规则，并与放行规则一起持久化
+  - 设置 `BLOCK_MAIL_PORTS=0 sh sb.sh` 可跳过屏蔽或移除脚本之前添加的屏蔽规则；脚本不会改动用户已有的规则，`--uninstall` 只会删除自己添加的规则。
+- 如果没有检测到活跃的本机防火墙，脚本会打印警告并提示需要放行的端口，同时提示未屏蔽出站 SMTP 端口。**云安全组 / 云服务商防火墙仍需手动放行** TCP `VLESS_PORT`、UDP `HY2_PORT`、UDP `TUIC_PORT`、TCP `SNELL_V6_PORT`。
 - 下载的 sing-box 压缩包在解压前会使用 GitHub Release API 中的 SHA-256 asset digest 进行校验。如果无法获取 digest（例如 API 触发限流），可设置 token：`GITHUB_TOKEN=... sh sb.sh`。
 
 ## 客户端配置
